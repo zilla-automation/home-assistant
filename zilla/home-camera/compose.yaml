@@ -1,0 +1,32 @@
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1
+    environment:
+      MTX_RTSPTRANSPORTS: tcp
+    ports:
+      - "127.0.0.1:18554:8554"
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:stable-standard-arm64
+    shm_size: 256mb
+    ports:
+      - "127.0.0.1:8971:8971"
+      - "127.0.0.1:15000:5000"
+    volumes:
+      - ./config:/config
+      - ./media:/media/frigate
+    depends_on:
+      - mediamtx
+  mosquitto:
+    image: eclipse-mosquitto:2
+    volumes:
+      - ./telegram-alerts/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+  telegram:
+    profiles: [telegram]
+    build: ./telegram-alerts
+    env_file:
+      - path: telegram.env
+        required: false
+    depends_on:
+      - mosquitto
+      - frigate
+    restart: unless-stopped

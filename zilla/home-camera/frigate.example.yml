@@ -1,0 +1,34 @@
+mqtt:
+  enabled: true
+  host: mosquitto
+face_recognition:
+  enabled: true
+  model_size: small
+objects:
+  track:
+    - person
+record:
+  enabled: false
+cameras:
+  laptop:
+    ffmpeg:
+      inputs:
+        - path: rtsp://mediamtx:8554/laptop
+          input_args: preset-rtsp-generic
+          roles:
+            - detect
+    detect:
+      enabled: true
+      width: 1280
+      height: 720
+      fps: 5
+version: 0.18-0
+
+go2rtc:
+  streams:
+    laptop: rtsp://mediamtx:8554/laptop
+
+snapshots:
+  enabled: true
+  retain:
+    default: 1
