@@ -44,10 +44,21 @@ def build_spotter():
     tokenizer = sentencepiece.SentencePieceProcessor(
         model_file=str(MODEL_DIR / "bpe.model")
     )
-    tokens = " ".join(tokenizer.encode("FLOW KEY", out_type=str))
+    pronunciations = {
+        "FLOW KEY": 4,
+        "FLO KEY": 3,
+        "FLOKI": 3,
+        "FLOCKY": 2.5,
+    }
     with TemporaryDirectory() as directory:
         keywords = Path(directory) / "keywords.txt"
-        keywords.write_text(f"{tokens} :3 #0.1 @Floki\n", encoding="utf-8")
+        keywords.write_text(
+            "".join(
+                f"{' '.join(tokenizer.encode(phrase, out_type=str))} :{score} #0.1 @Floki\n"
+                for phrase, score in pronunciations.items()
+            ),
+            encoding="utf-8",
+        )
         suffix = "epoch-12-avg-2-chunk-16-left-64.int8.onnx"
         return sherpa_onnx.KeywordSpotter(
             tokens=str(MODEL_DIR / "tokens.txt"),
@@ -211,7 +222,14 @@ def main():
                 )
                 if detect(spotter, stream, pcm):
                     break
-            print("\aFloki is listening", flush=True)
+        subprocess.run(
+            ["afplay", "/System/Library/Sounds/Pop.aiff"],
+            check=False,
+        )
+        print("Floki is listening", flush=True)
+        with sounddevice.RawInputStream(
+            samplerate=input_rate, channels=1, dtype="int16"
+        ) as mic:
             frames, _ = mic.read(input_rate * COMMAND_SECONDS)
             audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
         try:

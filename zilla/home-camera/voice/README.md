@@ -57,7 +57,7 @@ Create a Home Assistant long-lived access token in your local profile and
 enter it at the hidden prompt. The script also accepts `FLOKI_HA_TOKEN` from
 your process environment. Keep tokens and backups outside the repository.
 Give the terminal microphone permission when macOS asks. Say **Floki**,
-wait for the listening prompt, then speak your command. The listener
+wait for the MacBook's short chime, then speak your command. The listener
 captures a five-second command window and plays the reply through the Mac.
 Keep the Mac awake and the terminal process running for hands-free use.
 Ctrl+C stops the listener.
