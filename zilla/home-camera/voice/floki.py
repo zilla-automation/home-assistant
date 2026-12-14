@@ -7,7 +7,7 @@
 # ruff: noqa: T201
 
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from getpass import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -82,8 +82,9 @@ def detect(spotter, stream, pcm):
     return ""
 
 
-def cast_reply(speaker_name, audio, content_type):
-    """Serve one reply to a named Cast device on the local network."""
+@contextmanager
+def connect_speaker(speaker_name):
+    """Keep a connection to the selected Cast speaker while Floki is running."""
     speakers, browser = pychromecast.get_listed_chromecasts(
         friendly_names=[speaker_name], discovery_timeout=6
     )
@@ -91,57 +92,71 @@ def cast_reply(speaker_name, audio, content_type):
         if len(speakers) != 1:
             raise RuntimeError(f"Expected one Cast speaker named {speaker_name!r}")
         speaker = speakers[0]
-        speaker_ip = speaker.cast_info.host
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
-            route.connect((speaker_ip, speaker.cast_info.port))
-            local_ip = route.getsockname()[0]
-
-        path = f"/{uuid4().hex}/reply"
-        fetched = Event()
-
-        class ReplyHandler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.client_address[0] != speaker_ip or self.path != path:
-                    self.send_error(404)
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(audio)))
-                self.end_headers()
-                self.wfile.write(audio)
-                fetched.set()
-
-            def log_message(self, format, *args):
-                pass
-
         speaker.wait(timeout=8)
-        controller = speaker.media_controller
-        with ThreadingHTTPServer((local_ip, 0), ReplyHandler) as server:
-            server_thread = Thread(target=server.serve_forever, daemon=True)
-            server_thread.start()
-            try:
-                controller.play_media(
-                    f"http://{local_ip}:{server.server_port}{path}", content_type
-                )
-                if not fetched.wait(timeout=12):
-                    raise RuntimeError(f"{speaker_name} did not fetch the reply")
-                controller.block_until_active(timeout=8)
-                deadline = monotonic() + 45
-                while (
-                    controller.status.player_state in {"PLAYING", "BUFFERING"}
-                    and monotonic() < deadline
-                ):
-                    sleep(0.25)
-                print(f"Floki reply sent to {speaker_name}", flush=True)
-            finally:
-                server.shutdown()
+        yield speaker
     finally:
         if len(speakers) == 1:
             speakers[0].disconnect()
         browser.stop_discovery()
 
 
-def assist(audio, token, speaker_name=None):
+def cast_reply(speaker, audio, content_type):
+    """Serve the current reply and wait for the speaker to finish playing it."""
+    speaker_ip = speaker.cast_info.host
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((speaker_ip, speaker.cast_info.port))
+        local_ip = route.getsockname()[0]
+
+    path = f"/{uuid4().hex}/reply"
+    fetched = Event()
+
+    class ReplyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.client_address[0] != speaker_ip or self.path != path:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(audio)))
+            self.end_headers()
+            self.wfile.write(audio)
+            fetched.set()
+
+        def log_message(self, format, *args):
+            pass
+
+    controller = speaker.media_controller
+    with ThreadingHTTPServer((local_ip, 0), ReplyHandler) as server:
+        server_thread = Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            media_url = f"http://{local_ip}:{server.server_port}{path}"
+            controller.play_media(
+                media_url, content_type, stream_type="BUFFERED", title="Floki"
+            )
+            if not fetched.wait(timeout=12):
+                raise RuntimeError(f"{speaker.name} did not fetch the reply")
+            deadline = monotonic() + 45
+            while monotonic() < deadline:
+                status = controller.status
+                if (
+                    status.content_id == media_url
+                    and status.player_state == "IDLE"
+                    and status.idle_reason
+                ):
+                    if status.idle_reason != "FINISHED":
+                        raise RuntimeError(
+                            f"{speaker.name} stopped the reply ({status.idle_reason})"
+                        )
+                    print(f"Floki reply finished on {speaker.name}", flush=True)
+                    return
+                sleep(0.25)
+            raise RuntimeError(f"{speaker.name} did not confirm playback finished")
+        finally:
+            server.shutdown()
+
+
+def assist(audio, token, speaker=None):
     """Send one captured command to Assist and play the generated reply."""
     base = "http://localhost:8123"
     with connect("ws://localhost:8123/api/websocket", open_timeout=5) as socket:
@@ -184,8 +199,8 @@ def assist(audio, token, speaker_name=None):
         with urlopen(urljoin(base, audio_url), timeout=15) as response:
             reply = response.read()
             content_type = response.headers.get_content_type()
-        if speaker_name:
-            cast_reply(speaker_name, reply, content_type)
+        if speaker:
+            cast_reply(speaker, reply, content_type)
         else:
             with TemporaryDirectory() as directory:
                 audio_path = Path(directory) / "reply.mp3"
@@ -209,35 +224,41 @@ def main():
     token = os.environ.get("FLOKI_HA_TOKEN") or getpass("Home Assistant token: ")
     input_rate = int(sounddevice.query_devices(kind="input")["default_samplerate"])
     print("Listening for Floki. Pause for the prompt, then speak your command.")
-    while True:
-        with sounddevice.RawInputStream(
-            samplerate=input_rate, channels=1, dtype="int16"
-        ) as mic:
-            stream = spotter.create_stream()
-            conversion = None
-            while True:
-                frames, _ = mic.read(input_rate // 10)
-                pcm, conversion = audioop.ratecv(
-                    bytes(frames), 2, 1, input_rate, RATE, conversion
-                )
-                if detect(spotter, stream, pcm):
-                    break
-            print("Floki is listening", flush=True)
-            with subprocess.Popen(["afplay", "/System/Library/Sounds/Pop.aiff"]):
-                frames, _ = mic.read(input_rate * COMMAND_SECONDS)
-            audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
-            peak = audioop.max(audio, 2)
-            if 0 < peak < 10000:
-                audio = audioop.mul(audio, 2, min(4, 10000 / peak))
-        try:
-            assist(audio, token, args.cast_speaker)
-        except (
-            OSError,
-            RuntimeError,
-            subprocess.CalledProcessError,
-            ChromecastConnectionError,
-        ) as error:
-            print(f"Assist request failed: {error}", flush=True)
+    speaker = None
+    with ExitStack() as connections:
+        while True:
+            with sounddevice.RawInputStream(
+                samplerate=input_rate, channels=1, dtype="int16"
+            ) as mic:
+                stream = spotter.create_stream()
+                conversion = None
+                while True:
+                    frames, _ = mic.read(input_rate // 10)
+                    pcm, conversion = audioop.ratecv(
+                        bytes(frames), 2, 1, input_rate, RATE, conversion
+                    )
+                    if detect(spotter, stream, pcm):
+                        break
+                print("Floki is listening", flush=True)
+                with subprocess.Popen(["afplay", "/System/Library/Sounds/Pop.aiff"]):
+                    frames, _ = mic.read(input_rate * COMMAND_SECONDS)
+                audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
+                peak = audioop.max(audio, 2)
+                if 0 < peak < 10000:
+                    audio = audioop.mul(audio, 2, min(4, 10000 / peak))
+            try:
+                if args.cast_speaker and speaker is None:
+                    speaker = connections.enter_context(
+                        connect_speaker(args.cast_speaker)
+                    )
+                assist(audio, token, speaker)
+            except (
+                OSError,
+                RuntimeError,
+                subprocess.CalledProcessError,
+                ChromecastConnectionError,
+            ) as error:
+                print(f"Assist request failed: {error}", flush=True)
 
 
 if __name__ == "__main__":

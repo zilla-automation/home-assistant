@@ -107,5 +107,8 @@ uv run --script voice/floki.py --cast-speaker "Living Room speaker"
 
 The MacBook microphone still detects the wake word and captures the command.
 The Mac serves only the current spoken reply to the selected speaker through
-a short-lived local HTTP endpoint. Home Assistant can stay on localhost.
+a short-lived local HTTP endpoint. Floki keeps the Cast connection open between
+replies and waits for playback to finish before listening again. The speaker
+may chime again if its receiver closes while idle. Home Assistant can stay on
+localhost.
 Start the listener without `--cast-speaker` to use the MacBook speakers.
