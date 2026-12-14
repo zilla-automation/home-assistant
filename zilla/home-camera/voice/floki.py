@@ -31,7 +31,7 @@ import sounddevice
 from websockets.sync.client import connect
 
 RATE = 16000
-COMMAND_SECONDS = 5
+COMMAND_SECONDS = 6
 MODEL_DIR = (
     Path(__file__).resolve().parents[1]
     / "voice-models"
@@ -156,7 +156,7 @@ def assist(audio, token, speaker_name=None):
                     "type": "assist_pipeline/run",
                     "start_stage": "stt",
                     "end_stage": "tts",
-                    "input": {"sample_rate": RATE},
+                    "input": {"sample_rate": RATE, "no_vad": True},
                 }
             )
         )
@@ -222,16 +222,13 @@ def main():
                 )
                 if detect(spotter, stream, pcm):
                     break
-        subprocess.run(
-            ["afplay", "/System/Library/Sounds/Pop.aiff"],
-            check=False,
-        )
-        print("Floki is listening", flush=True)
-        with sounddevice.RawInputStream(
-            samplerate=input_rate, channels=1, dtype="int16"
-        ) as mic:
-            frames, _ = mic.read(input_rate * COMMAND_SECONDS)
+            print("Floki is listening", flush=True)
+            with subprocess.Popen(["afplay", "/System/Library/Sounds/Pop.aiff"]):
+                frames, _ = mic.read(input_rate * COMMAND_SECONDS)
             audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
+            peak = audioop.max(audio, 2)
+            if 0 < peak < 10000:
+                audio = audioop.mul(audio, 2, min(4, 10000 / peak))
         try:
             assist(audio, token, args.cast_speaker)
         except (
