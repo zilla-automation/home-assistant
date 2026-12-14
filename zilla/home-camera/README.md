@@ -43,3 +43,8 @@ and configure Home Assistant and Frigate to use the same MQTT broker. The
 Compose broker and local Frigate UI are scoped to the Docker network and
 loopback as applicable. For a separate Home Assistant host, arrange private
 network access to Frigate and use a shared, authenticated MQTT broker.
+
+## Recreate Floki on an Apple Silicon Mac
+
+Use the [M1 setup guide](voice/README.md) for the Home Assistant container,
+local speech models, Floki wake word, and optional Ollama conversation agent.

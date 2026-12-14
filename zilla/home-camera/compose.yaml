@@ -30,3 +30,28 @@ services:
       - mosquitto
       - frigate
     restart: unless-stopped
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    profiles: [home]
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      TZ: Africa/Johannesburg
+    volumes:
+      - ./home-assistant-data:/config
+  whisper:
+    image: rhasspy/wyoming-whisper:latest
+    profiles: [voice]
+    command: [--model, tiny-int8, --language, en]
+    volumes:
+      - whisper-data:/data
+  piper:
+    image: rhasspy/wyoming-piper:latest
+    profiles: [voice]
+    command: [--voice, en_US-lessac-medium]
+    volumes:
+      - piper-data:/data
+
+volumes:
+  whisper-data:
+  piper-data:
