@@ -112,3 +112,28 @@ replies and waits for playback to finish before listening again. The speaker
 may chime again if its receiver closes while idle. Home Assistant can stay on
 localhost.
 Start the listener without `--cast-speaker` to use the MacBook speakers.
+
+## Optional Codex subscription voice on the Mac
+
+Floki can send the finished Home Assistant reply text to an experimental
+[Codex Voice bridge](https://github.com/AurelioB/ha-codex-voice) on localhost.
+The Mac still captures the wake word, Whisper transcribes the command, and the
+existing Home Assistant or Qwen agent writes the reply. The bridge uses
+Codex's experimental Realtime transport for speech synthesis only.
+
+Use the bridge from commit
+[`065413f`](https://github.com/AurelioB/ha-codex-voice/tree/065413f517ee9150b5bdce47cd685212db169bf9).
+Follow its bridge setup with a separate, file-backed Codex login, a private
+bridge token file, and the bridge bound to `127.0.0.1:8787`. Leave the device
+token unset. The current Home Assistant installation uses the bridge directly
+through the Mac listener because the optional Home Assistant component failed
+to load on this version. Keep Piper configured in the Home Assistant pipeline.
+
+```sh
+uv run --script voice/floki.py --cast-speaker "Living Room speaker" \
+  --codex-voice-token-file voice-models/codex-voice/bridge.token
+```
+
+The listener uses the Spruce voice. If synthesis fails or the bridge is offline,
+the same reply plays through Piper. Omit the token-file option for local-only
+speech. The Codex login and bridge token are local secrets.

@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
 from urllib.parse import urljoin
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import audioop
@@ -156,7 +156,31 @@ def cast_reply(speaker, audio, content_type):
             server.shutdown()
 
 
-def assist(audio, token, speaker=None):
+def synthesize_codex(reply_text, token):
+    """Send only the finished reply text to the local Codex Voice bridge."""
+    payload = json.dumps(
+        {"text": reply_text, "voice": "spruce", "language": "en-US"}
+    ).encode()
+    request = Request(
+        "http://127.0.0.1:8787/v1/synthesize",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urlopen(request, timeout=38) as response:
+        audio = response.read(10_000_001)
+    if (
+        not 44 < len(audio) <= 10_000_000
+        or audio[0:4] != b"RIFF"
+        or audio[8:12] != b"WAVE"
+    ):
+        raise RuntimeError("Codex Voice returned invalid audio")
+    return audio, "audio/wav"
+
+
+def assist(audio, token, speaker=None, codex_voice_token=None):
     """Send one captured command to Assist and play the generated reply."""
     base = "http://localhost:8123"
     with connect("ws://localhost:8123/api/websocket", open_timeout=5) as socket:
@@ -176,6 +200,7 @@ def assist(audio, token, speaker=None):
             )
         )
         audio_url = None
+        reply_text = None
         while True:
             message = json.loads(socket.recv(timeout=45))
             if message["type"] == "result" and not message["success"]:
@@ -190,22 +215,39 @@ def assist(audio, token, speaker=None):
                 socket.send(prefix)
             elif event_type == "error":
                 raise RuntimeError(data.get("message", "Assist pipeline failed"))
+            elif event_type == "intent-end":
+                reply_text = (
+                    data["intent_output"]["response"]
+                    .get("speech", {})
+                    .get("plain", {})
+                    .get("speech")
+                )
             elif event_type == "tts-end":
                 audio_url = data["tts_output"]["url"]
             elif event_type == "run-end":
                 break
 
-    if audio_url:
+    reply = None
+    if codex_voice_token and reply_text:
+        try:
+            reply, content_type = synthesize_codex(reply_text, codex_voice_token)
+            print("Floki generated a Codex Voice reply", flush=True)
+        except (OSError, RuntimeError) as error:
+            print(f"Codex Voice unavailable; using local speech: {error}", flush=True)
+    if reply is None:
+        if audio_url is None:
+            return
         with urlopen(urljoin(base, audio_url), timeout=15) as response:
             reply = response.read()
             content_type = response.headers.get_content_type()
-        if speaker:
-            cast_reply(speaker, reply, content_type)
-        else:
-            with TemporaryDirectory() as directory:
-                audio_path = Path(directory) / "reply.mp3"
-                audio_path.write_bytes(reply)
-                subprocess.run(["afplay", str(audio_path)], check=True)
+    if speaker:
+        cast_reply(speaker, reply, content_type)
+    else:
+        with TemporaryDirectory() as directory:
+            extension = "wav" if content_type == "audio/wav" else "mp3"
+            audio_path = Path(directory) / f"reply.{extension}"
+            audio_path.write_bytes(reply)
+            subprocess.run(["afplay", str(audio_path)], check=True)
 
 
 def main():
@@ -213,6 +255,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-model", action="store_true")
     parser.add_argument("--cast-speaker", help="Google Cast device display name")
+    parser.add_argument(
+        "--codex-voice-token-file",
+        type=Path,
+        help="Read the local Codex Voice bridge token from this file",
+    )
     args = parser.parse_args()
     if not MODEL_DIR.is_dir():
         parser.exit(1, "Run voice/download-wake-model.sh first.\n")
@@ -222,6 +269,11 @@ def main():
         return
 
     token = os.environ.get("FLOKI_HA_TOKEN") or getpass("Home Assistant token: ")
+    codex_token = (
+        args.codex_voice_token_file.read_text(encoding="utf-8").strip()
+        if args.codex_voice_token_file
+        else None
+    )
     input_rate = int(sounddevice.query_devices(kind="input")["default_samplerate"])
     print("Listening for Floki. Pause for the prompt, then speak your command.")
     speaker = None
@@ -251,7 +303,7 @@ def main():
                     speaker = connections.enter_context(
                         connect_speaker(args.cast_speaker)
                     )
-                assist(audio, token, speaker)
+                assist(audio, token, speaker, codex_token)
             except (
                 OSError,
                 RuntimeError,
