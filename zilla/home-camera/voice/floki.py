@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["sherpa-onnx==1.13.8", "sentencepiece==0.2.3", "sounddevice==0.5.6", "websockets==17.4"]
+# dependencies = ["sherpa-onnx==1.13.8", "sentencepiece==0.2.3", "sounddevice==0.5.6", "websockets==17.4", "PyChromecast==14.1.1"]
 # ///
 """Listen for Floki on macOS and run the local Home Assistant voice pipeline."""
 
@@ -9,15 +9,22 @@
 import argparse
 from contextlib import suppress
 from getpass import getpass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, sleep
 from urllib.parse import urljoin
 from urllib.request import urlopen
+from uuid import uuid4
 
 import audioop
+import pychromecast
+from pychromecast.error import ChromecastConnectionError
 import sentencepiece
 import sherpa_onnx
 import sounddevice
@@ -64,7 +71,66 @@ def detect(spotter, stream, pcm):
     return ""
 
 
-def assist(audio, token):
+def cast_reply(speaker_name, audio, content_type):
+    """Serve one reply to a named Cast device on the local network."""
+    speakers, browser = pychromecast.get_listed_chromecasts(
+        friendly_names=[speaker_name], discovery_timeout=6
+    )
+    try:
+        if len(speakers) != 1:
+            raise RuntimeError(f"Expected one Cast speaker named {speaker_name!r}")
+        speaker = speakers[0]
+        speaker_ip = speaker.cast_info.host
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect((speaker_ip, speaker.cast_info.port))
+            local_ip = route.getsockname()[0]
+
+        path = f"/{uuid4().hex}/reply"
+        fetched = Event()
+
+        class ReplyHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.client_address[0] != speaker_ip or self.path != path:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(audio)))
+                self.end_headers()
+                self.wfile.write(audio)
+                fetched.set()
+
+            def log_message(self, format, *args):
+                pass
+
+        speaker.wait(timeout=8)
+        controller = speaker.media_controller
+        with ThreadingHTTPServer((local_ip, 0), ReplyHandler) as server:
+            server_thread = Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
+            try:
+                controller.play_media(
+                    f"http://{local_ip}:{server.server_port}{path}", content_type
+                )
+                if not fetched.wait(timeout=12):
+                    raise RuntimeError(f"{speaker_name} did not fetch the reply")
+                controller.block_until_active(timeout=8)
+                deadline = monotonic() + 45
+                while (
+                    controller.status.player_state in {"PLAYING", "BUFFERING"}
+                    and monotonic() < deadline
+                ):
+                    sleep(0.25)
+                print(f"Floki reply sent to {speaker_name}", flush=True)
+            finally:
+                server.shutdown()
+    finally:
+        if len(speakers) == 1:
+            speakers[0].disconnect()
+        browser.stop_discovery()
+
+
+def assist(audio, token, speaker_name=None):
     """Send one captured command to Assist and play the generated reply."""
     base = "http://localhost:8123"
     with connect("ws://localhost:8123/api/websocket", open_timeout=5) as socket:
@@ -104,17 +170,23 @@ def assist(audio, token):
                 break
 
     if audio_url:
-        with TemporaryDirectory() as directory:
-            audio_path = Path(directory) / "reply.mp3"
-            with urlopen(urljoin(base, audio_url), timeout=15) as response:
-                audio_path.write_bytes(response.read())
-            subprocess.run(["afplay", str(audio_path)], check=True)
+        with urlopen(urljoin(base, audio_url), timeout=15) as response:
+            reply = response.read()
+            content_type = response.headers.get_content_type()
+        if speaker_name:
+            cast_reply(speaker_name, reply, content_type)
+        else:
+            with TemporaryDirectory() as directory:
+                audio_path = Path(directory) / "reply.mp3"
+                audio_path.write_bytes(reply)
+                subprocess.run(["afplay", str(audio_path)], check=True)
 
 
 def main():
     """Test model loading or listen for local wake-word commands."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-model", action="store_true")
+    parser.add_argument("--cast-speaker", help="Google Cast device display name")
     args = parser.parse_args()
     if not MODEL_DIR.is_dir():
         parser.exit(1, "Run voice/download-wake-model.sh first.\n")
@@ -143,8 +215,13 @@ def main():
             frames, _ = mic.read(input_rate * COMMAND_SECONDS)
             audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
         try:
-            assist(audio, token)
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+            assist(audio, token, args.cast_speaker)
+        except (
+            OSError,
+            RuntimeError,
+            subprocess.CalledProcessError,
+            ChromecastConnectionError,
+        ) as error:
             print(f"Assist request failed: {error}", flush=True)
 
 

@@ -95,3 +95,17 @@ increasing the context. Keep locks out of model-controlled tools.
 [sherpa]: https://k2-fsa.github.io/sherpa/onnx/kws/index.html
 [ollama-mac]: https://docs.ollama.com/macos
 [ollama-ha]: https://www.home-assistant.io/integrations/ollama/
+
+## Play Floki's replies through Google Home
+
+Keep the Mac and speaker on the same local network. Run the same listener
+with the speaker's exact Google Home display name:
+
+```sh
+uv run --script voice/floki.py --cast-speaker "Living Room speaker"
+```
+
+The MacBook microphone still detects the wake word and captures the command.
+The Mac serves only the current spoken reply to the selected speaker through
+a short-lived local HTTP endpoint. Home Assistant can stay on localhost.
+Start the listener without `--cast-speaker` to use the MacBook speakers.
