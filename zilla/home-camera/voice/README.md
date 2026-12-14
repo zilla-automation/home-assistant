@@ -58,7 +58,8 @@ enter it at the hidden prompt. The script also accepts `FLOKI_HA_TOKEN` from
 your process environment. Keep tokens and backups outside the repository.
 Give the terminal microphone permission when macOS asks. Say **Floki**,
 wait for the MacBook's short chime, then speak your command. The listener
-captures a six-second command window and plays the reply through the Mac.
+detects a short pause to end the command, with a ten-second cap, and plays
+the reply through the Mac.
 Keep the Mac awake and the terminal process running for hands-free use.
 Ctrl+C stops the listener.
 

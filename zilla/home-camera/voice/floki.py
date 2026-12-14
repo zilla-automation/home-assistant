@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["sherpa-onnx==1.13.8", "sentencepiece==0.2.3", "sounddevice==0.5.6", "websockets==17.4", "PyChromecast==14.1.1"]
+# dependencies = ["sherpa-onnx==1.13.8", "sentencepiece==0.2.3", "sounddevice==0.5.6", "websockets==17.4", "PyChromecast==14.1.1", "webrtcvad-wheels==2.0.14.post1"]
 # ///
 """Listen for Floki on macOS and run the local Home Assistant voice pipeline."""
 
@@ -28,10 +28,14 @@ from pychromecast.error import ChromecastConnectionError
 import sentencepiece
 import sherpa_onnx
 import sounddevice
+import webrtcvad
 from websockets.sync.client import connect
 
 RATE = 16000
-COMMAND_SECONDS = 6
+COMMAND_SECONDS = 10
+SPEECH_START_TICKS = 35
+SPEECH_END_TICKS = 6
+VAD_FRAME_BYTES = RATE * 2 // 50
 MODEL_DIR = (
     Path(__file__).resolve().parents[1]
     / "voice-models"
@@ -156,6 +160,43 @@ def cast_reply(speaker, audio, content_type):
             server.shutdown()
 
 
+def capture_command(mic, input_rate):
+    """Record a command, ending after a brief pause once speech has started."""
+    vad = webrtcvad.Vad(1)
+    chunks = []
+    conversion = None
+    heard_speech = False
+    voiced_ticks = 0
+    quiet_ticks = 0
+    for tick in range(COMMAND_SECONDS * 10):
+        frames, _ = mic.read(input_rate // 10)
+        pcm, conversion = audioop.ratecv(
+            bytes(frames), 2, 1, input_rate, RATE, conversion
+        )
+        chunks.append(pcm)
+        voiced = (
+            sum(
+                vad.is_speech(pcm[offset : offset + VAD_FRAME_BYTES], RATE)
+                for offset in range(0, len(pcm) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES)
+            )
+            >= 2
+        )
+
+        if voiced:
+            voiced_ticks += 1
+            quiet_ticks = 0
+            if voiced_ticks >= 2:
+                heard_speech = True
+        elif heard_speech:
+            quiet_ticks += 1
+            if quiet_ticks >= SPEECH_END_TICKS:
+                break
+        elif tick >= SPEECH_START_TICKS:
+            return b""
+
+    return b"".join(chunks) if heard_speech else b""
+
+
 def synthesize_codex(reply_text, token):
     """Send only the finished reply text to the local Codex Voice bridge."""
     payload = json.dumps(
@@ -183,6 +224,8 @@ def synthesize_codex(reply_text, token):
 def assist(audio, token, speaker=None, codex_voice_token=None):
     """Send one captured command to Assist and play the generated reply."""
     base = "http://localhost:8123"
+    started = monotonic()
+    transcribed_at = None
     with connect("ws://localhost:8123/api/websocket", open_timeout=5) as socket:
         json.loads(socket.recv(timeout=5))
         socket.send(json.dumps({"type": "auth", "access_token": token}))
@@ -215,7 +258,15 @@ def assist(audio, token, speaker=None, codex_voice_token=None):
                 socket.send(prefix)
             elif event_type == "error":
                 raise RuntimeError(data.get("message", "Assist pipeline failed"))
+            elif event_type == "stt-end":
+                transcribed_at = monotonic()
             elif event_type == "intent-end":
+                if transcribed_at is not None:
+                    print(
+                        f"Floki timing: transcription {transcribed_at - started:.1f}s, "
+                        f"reply generation {monotonic() - transcribed_at:.1f}s",
+                        flush=True,
+                    )
                 reply_text = (
                     data["intent_output"]["response"]
                     .get("speech", {})
@@ -230,8 +281,12 @@ def assist(audio, token, speaker=None, codex_voice_token=None):
     reply = None
     if codex_voice_token and reply_text:
         try:
+            voice_started = monotonic()
             reply, content_type = synthesize_codex(reply_text, codex_voice_token)
-            print("Floki generated a Codex Voice reply", flush=True)
+            print(
+                f"Floki timing: Codex Voice {monotonic() - voice_started:.1f}s",
+                flush=True,
+            )
         except (OSError, RuntimeError) as error:
             print(f"Codex Voice unavailable; using local speech: {error}", flush=True)
     if reply is None:
@@ -293,8 +348,15 @@ def main():
                         break
                 print("Floki is listening", flush=True)
                 with subprocess.Popen(["afplay", "/System/Library/Sounds/Pop.aiff"]):
-                    frames, _ = mic.read(input_rate * COMMAND_SECONDS)
-                audio, _ = audioop.ratecv(bytes(frames), 2, 1, input_rate, RATE, None)
+                    capture_started = monotonic()
+                    audio = capture_command(mic, input_rate)
+                if not audio:
+                    print("Floki did not hear a command", flush=True)
+                    continue
+                print(
+                    f"Floki timing: recording {monotonic() - capture_started:.1f}s",
+                    flush=True,
+                )
                 peak = audioop.max(audio, 2)
                 if 0 < peak < 10000:
                     audio = audioop.mul(audio, 2, min(4, 10000 / peak))
