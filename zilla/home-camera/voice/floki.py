@@ -10,13 +10,14 @@ import argparse
 from contextlib import ExitStack, contextmanager, suppress
 from getpass import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -104,7 +105,7 @@ def connect_speaker(speaker_name):
         browser.stop_discovery()
 
 
-def cast_reply(speaker, audio, content_type):
+def cast_reply(speaker, audio, content_type, *, started=None):
     """Serve the current reply and wait for the speaker to finish playing it."""
     speaker_ip = speaker.cast_info.host
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
@@ -113,18 +114,41 @@ def cast_reply(speaker, audio, content_type):
 
     path = f"/{uuid4().hex}/reply"
     fetched = Event()
+    streaming = not isinstance(audio, bytes)
+    stream_failed = Event()
+    stream_claim = Lock()
 
     class ReplyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self):
             if self.client_address[0] != speaker_ip or self.path != path:
                 self.send_error(404)
                 return
+            if streaming and not stream_claim.acquire(blocking=False):
+                self.send_error(409)
+                return
             self.send_response(200)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(audio)))
+            if streaming:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Content-Length", str(len(audio)))
             self.end_headers()
-            self.wfile.write(audio)
-            fetched.set()
+            try:
+                if streaming:
+                    for chunk in audio:
+                        self.wfile.write(
+                            f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n"
+                        )
+                        fetched.set()
+                    self.wfile.write(b"0\r\n\r\n")
+                else:
+                    self.wfile.write(audio)
+                    fetched.set()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as _error:
+                stream_failed.set()
+                self.close_connection = True
 
         def log_message(self, format, *args):
             pass
@@ -136,13 +160,30 @@ def cast_reply(speaker, audio, content_type):
         try:
             media_url = f"http://{local_ip}:{server.server_port}{path}"
             controller.play_media(
-                media_url, content_type, stream_type="BUFFERED", title="Floki"
+                media_url,
+                content_type,
+                stream_type="LIVE" if streaming else "BUFFERED",
+                title="Floki",
             )
             if not fetched.wait(timeout=12):
                 raise RuntimeError(f"{speaker.name} did not fetch the reply")
-            deadline = monotonic() + 45
+            deadline = monotonic() + 90
+            playing = False
             while monotonic() < deadline:
+                if stream_failed.is_set():
+                    raise RuntimeError("Google Cast audio transfer stopped")
                 status = controller.status
+                if (
+                    status.content_id == media_url
+                    and status.player_state == "PLAYING"
+                    and not playing
+                ):
+                    playing = True
+                    if started is not None:
+                        print(
+                            f"Floki timing: voice to speaker {monotonic() - started:.1f}s",
+                            flush=True,
+                        )
                 if (
                     status.content_id == media_url
                     and status.player_state == "IDLE"
@@ -197,20 +238,25 @@ def capture_command(mic, input_rate):
     return b"".join(chunks) if heard_speech else b""
 
 
-def synthesize_codex(reply_text, token):
-    """Send only the finished reply text to the local Codex Voice bridge."""
+def codex_request(reply_text, token, *, stream=False):
+    """Build a request containing only the finished reply text."""
     payload = json.dumps(
         {"text": reply_text, "voice": "spruce", "language": "en-US"}
     ).encode()
-    request = Request(
-        "http://127.0.0.1:8787/v1/synthesize",
+    url = "http://127.0.0.1:8787/v1/synthesize"
+    return Request(
+        url + ("/stream" if stream else ""),
         data=payload,
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         },
     )
-    with urlopen(request, timeout=38) as response:
+
+
+def synthesize_codex(reply_text, token):
+    """Fetch a complete reply for local playback."""
+    with urlopen(codex_request(reply_text, token), timeout=38) as response:
         audio = response.read(10_000_001)
     if (
         not 44 < len(audio) <= 10_000_000
@@ -219,6 +265,73 @@ def synthesize_codex(reply_text, token):
     ):
         raise RuntimeError("Codex Voice returned invalid audio")
     return audio, "audio/wav"
+
+
+@contextmanager
+def stream_codex(reply_text, token):
+    """Encode streaming bridge WAV as progressive MP3 for Google Cast."""
+    with (
+        urlopen(codex_request(reply_text, token, stream=True), timeout=38) as source,
+        subprocess.Popen(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "2048",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "wav",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "64k",
+                "-write_xing",
+                "0",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as encoder,
+    ):
+        errors = []
+
+        def feed():
+            try:
+                with encoder.stdin as writer:
+                    while chunk := source.read1(4096):
+                        writer.write(chunk)
+                        writer.flush()
+            except (OSError, ValueError) as error:
+                errors.append(error)
+
+        feeder = Thread(target=feed, daemon=True)
+        feeder.start()
+        try:
+            first = encoder.stdout.read1(4096)
+            if not first:
+                raise RuntimeError("Codex Voice returned no stream audio")
+
+            def remaining():
+                while chunk := encoder.stdout.read1(4096):
+                    yield chunk
+                if encoder.wait(timeout=3) or errors:
+                    raise RuntimeError("Codex Voice audio stream ended early")
+
+            yield chain((first,), remaining())
+        finally:
+            if encoder.poll() is None:
+                encoder.kill()
 
 
 def assist(audio, token, speaker=None, codex_voice_token=None):
@@ -282,12 +395,16 @@ def assist(audio, token, speaker=None, codex_voice_token=None):
     if codex_voice_token and reply_text:
         try:
             voice_started = monotonic()
+            if speaker:
+                with stream_codex(reply_text, codex_voice_token) as chunks:
+                    cast_reply(speaker, chunks, "audio/mpeg", started=voice_started)
+                return
             reply, content_type = synthesize_codex(reply_text, codex_voice_token)
             print(
                 f"Floki timing: Codex Voice {monotonic() - voice_started:.1f}s",
                 flush=True,
             )
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Codex Voice unavailable; using local speech: {error}", flush=True)
     if reply is None:
         if audio_url is None:
