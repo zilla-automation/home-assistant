@@ -137,6 +137,7 @@ uv run --script voice/floki.py --cast-speaker "Living Room speaker" \
 
 The listener uses the Spruce voice. For Google Cast, FFmpeg encodes the
 bridge’s audio as streaming MP3 so the speaker can start before synthesis
-finishes. If synthesis fails or the bridge is offline,
+finishes. Without `--cast-speaker`, the listener streams the reply directly
+to the Mac's default audio output. If synthesis fails or the bridge is offline,
 the same reply plays through Piper. Omit the token-file option for local-only
 speech. The Codex login and bridge token are local secrets.

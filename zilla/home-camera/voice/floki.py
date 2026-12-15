@@ -22,6 +22,7 @@ from time import monotonic, sleep
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from uuid import uuid4
+import wave
 
 import audioop
 import pychromecast
@@ -254,17 +255,40 @@ def codex_request(reply_text, token, *, stream=False):
     )
 
 
-def synthesize_codex(reply_text, token):
-    """Fetch a complete reply for local playback."""
-    with urlopen(codex_request(reply_text, token), timeout=38) as response:
-        audio = response.read(10_000_001)
-    if (
-        not 44 < len(audio) <= 10_000_000
-        or audio[0:4] != b"RIFF"
-        or audio[8:12] != b"WAVE"
+def play_codex_locally(reply_text, token, *, started):
+    """Feed streamed speech to the Mac audio output in short blocks."""
+    with (
+        urlopen(codex_request(reply_text, token, stream=True), timeout=38) as source,
+        wave.open(source, "rb") as audio,
     ):
-        raise RuntimeError("Codex Voice returned invalid audio")
-    return audio, "audio/wav"
+        if audio.getnchannels() != 1 or audio.getsampwidth() != 2:
+            raise RuntimeError("Codex Voice returned an unsupported audio format")
+        input_rate = audio.getframerate()
+        output_rate = int(
+            sounddevice.query_devices(kind="output")["default_samplerate"]
+        )
+        block_size = input_rate // 5
+        if not (chunk := audio.readframes(block_size)):
+            raise RuntimeError("Codex Voice returned no stream audio")
+
+        conversion = None
+        with sounddevice.RawOutputStream(
+            samplerate=output_rate, channels=1, dtype="int16"
+        ) as output:
+            while chunk:
+                pcm, conversion = audioop.ratecv(
+                    chunk, 2, 1, input_rate, output_rate, conversion
+                )
+                if started is not None:
+                    latency = monotonic() - started + output.latency
+                    print(
+                        f"Floki timing: voice to Mac speakers {latency:.1f}s",
+                        flush=True,
+                    )
+                    started = None
+                output.write(pcm)
+                chunk = audio.readframes(block_size)
+        print("Floki reply finished on the Mac speakers", flush=True)
 
 
 @contextmanager
@@ -391,27 +415,30 @@ def assist(audio, token, speaker=None, codex_voice_token=None):
             elif event_type == "run-end":
                 break
 
-    reply = None
     if codex_voice_token and reply_text:
         try:
             voice_started = monotonic()
             if speaker:
                 with stream_codex(reply_text, codex_voice_token) as chunks:
                     cast_reply(speaker, chunks, "audio/mpeg", started=voice_started)
-                return
-            reply, content_type = synthesize_codex(reply_text, codex_voice_token)
-            print(
-                f"Floki timing: Codex Voice {monotonic() - voice_started:.1f}s",
-                flush=True,
-            )
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            else:
+                play_codex_locally(reply_text, codex_voice_token, started=voice_started)
+        except (
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            wave.Error,
+            EOFError,
+            sounddevice.PortAudioError,
+        ) as error:
             print(f"Codex Voice unavailable; using local speech: {error}", flush=True)
-    if reply is None:
-        if audio_url is None:
+        else:
             return
-        with urlopen(urljoin(base, audio_url), timeout=15) as response:
-            reply = response.read()
-            content_type = response.headers.get_content_type()
+    if audio_url is None:
+        return
+    with urlopen(urljoin(base, audio_url), timeout=15) as response:
+        reply = response.read()
+        content_type = response.headers.get_content_type()
     if speaker:
         cast_reply(speaker, reply, content_type)
     else:
